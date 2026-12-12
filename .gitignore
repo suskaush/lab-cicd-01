@@ -1,0 +1,18 @@
+# Local environment settings and credentials
+.env
+.env.*
+!.env.example
+.aws/
+*.pem
+*.key
+
+# Python-generated files
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Local logs and operating-system files
+*.log
+.DS_Store
+Thumbs.db
