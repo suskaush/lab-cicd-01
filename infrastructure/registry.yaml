@@ -1,0 +1,14 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: ECR repository for LAB-CICD-01 application images
+
+Resources:
+  ApplicationRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: lab-cicd-01/app
+      ImageTagMutability: IMMUTABLE
+
+Outputs:
+  RepositoryUri:
+    Description: ECR address used to tag and push application images
+    Value: !GetAtt ApplicationRepository.RepositoryUri
