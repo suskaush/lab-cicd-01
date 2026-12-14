@@ -16,3 +16,6 @@ __pycache__/
 *.log
 .DS_Store
 Thumbs.db
+
+# Maven-generated application build files
+/app/target/
