@@ -47,7 +47,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-            - name: Build the Docker image
+      - name: Build the Docker image
         env:
           IMAGE_TAG: ${{ github.sha }}
         run: |
