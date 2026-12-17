@@ -46,3 +46,11 @@ jobs:
           path: app/target/ROOT.war
           if-no-files-found: error
           retention-days: 7
+
+            - name: Build the Docker image
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build --tag "lab-cicd-01-app:${IMAGE_TAG}" ./app
+          docker image inspect "lab-cicd-01-app:${IMAGE_TAG}" \
+            --format 'Image ID: {{.Id}}'
