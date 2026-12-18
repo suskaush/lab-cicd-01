@@ -54,7 +54,7 @@ jobs:
           docker build --tag "lab-cicd-01-app:${IMAGE_TAG}" ./app
           docker image inspect "lab-cicd-01-app:${IMAGE_TAG}" \
             --format 'Image ID: {{.Id}}'
-          - name: Start the application container
+      - name: Start the application container
         env:
           IMAGE_TAG: ${{ github.sha }}
         run: |
