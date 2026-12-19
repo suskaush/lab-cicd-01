@@ -1,0 +1,142 @@
+name: Execute reviewed ECR change set
+
+on:
+  workflow_dispatch:
+    inputs:
+      change_set_arn:
+        description: "Paste the ARN of the reviewed registry change set"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: lab-cicd-01-registry
+  cancel-in-progress: false
+
+jobs:
+  execute:
+    name: Execute reviewed registry change set
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      AWS_REGION: us-east-1
+      AWS_PAGER: ""
+      STACK_NAME: lab-cicd-01-registry
+      CHANGE_SET_ARN: ${{ inputs.change_set_arn }}
+
+    steps:
+      - name: Configure temporary AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: "893781670412"
+
+      - name: Verify the reviewed change set
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws cloudformation describe-change-set \
+            --change-set-name "$CHANGE_SET_ARN" \
+            --output json > change-set.json
+
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          with open("change-set.json") as file:
+              proposal = json.load(file)
+
+          def require(condition, message):
+              if not condition:
+                  sys.exit(message)
+
+          expected_prefix = (
+              "arn:aws:cloudformation:us-east-1:893781670412:changeSet/"
+          )
+
+          require(
+              os.environ["CHANGE_SET_ARN"].startswith(expected_prefix),
+              "STOP: Change-set ARN has an unexpected account or region."
+          )
+          require(
+              proposal["ChangeSetId"] == os.environ["CHANGE_SET_ARN"],
+              "STOP: Returned change set does not match the supplied ARN."
+          )
+          require(
+              proposal["StackName"] == os.environ["STACK_NAME"],
+              "STOP: Change set belongs to a different stack."
+          )
+          require(
+              proposal["Status"] == "CREATE_COMPLETE",
+              "STOP: Change-set preparation is not complete."
+          )
+          require(
+              proposal["ExecutionStatus"] == "AVAILABLE",
+              "STOP: Change set is not available for execution."
+          )
+
+          changes = proposal.get("Changes", [])
+          require(
+              len(changes) == 1,
+              "STOP: Expected exactly one resource change."
+          )
+
+          resource = changes[0]["ResourceChange"]
+          require(
+              resource["Action"] == "Add"
+              and resource["LogicalResourceId"] == "ApplicationRepository"
+              and resource["ResourceType"] == "AWS::ECR::Repository",
+              "STOP: Resource change differs from the reviewed repository addition."
+          )
+
+          print("Verification passed: registry change set is ready.")
+          print(json.dumps(resource, indent=2))
+          PY
+
+      - name: Execute the reviewed change set
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws cloudformation execute-change-set \
+            --change-set-name "$CHANGE_SET_ARN" \
+            --no-disable-rollback
+
+          echo "Execution requested. Waiting for CloudFormation comes next."
+
+      - name: Wait for registry creation
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! aws cloudformation wait stack-create-complete \
+            --stack-name "$STACK_NAME"; then
+            echo "Stack creation did not complete successfully."
+
+            aws cloudformation describe-stack-events \
+              --stack-name "$STACK_NAME" \
+              --query 'StackEvents[].[Timestamp,LogicalResourceId,ResourceStatus,ResourceStatusReason]' \
+              --output table
+
+            exit 1
+          fi
+
+          echo "Registry stack reached CREATE_COMPLETE."
+
+      - name: Display registry stack outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws cloudformation describe-stacks \
+            --stack-name "$STACK_NAME" \
+            --query 'Stacks[0].{Status:StackStatus,Outputs:Outputs}' \
+            --output json
