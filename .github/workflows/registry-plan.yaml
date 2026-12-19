@@ -1,0 +1,82 @@
+name: Prepare ECR change set
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-cicd-01-registry
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Validate and prepare registry
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      AWS_REGION: us-east-1
+      AWS_PAGER: ""
+      STACK_NAME: lab-cicd-01-registry
+      CHANGE_SET_NAME: registry-${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - name: Download reviewed source
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Check CloudFormation template
+        run: |
+          python -m pip install cfn-lint
+          cfn-lint infrastructure/registry.yaml
+
+      - name: Configure temporary AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: "893781670412"
+
+      - name: Validate template with AWS
+        run: |
+          aws cloudformation validate-template \
+            --template-body file://infrastructure/registry.yaml
+
+      - name: Prepare creation change set
+        run: |
+          aws cloudformation create-change-set \
+            --stack-name "$STACK_NAME" \
+            --change-set-name "$CHANGE_SET_NAME" \
+            --change-set-type CREATE \
+            --template-body file://infrastructure/registry.yaml \
+            --description "Registry proposal from commit ${GITHUB_SHA}"
+
+      - name: Wait for and display the proposal
+        run: |
+          if ! aws cloudformation wait change-set-create-complete \
+            --stack-name "$STACK_NAME" \
+            --change-set-name "$CHANGE_SET_NAME"; then
+            aws cloudformation describe-change-set \
+              --stack-name "$STACK_NAME" \
+              --change-set-name "$CHANGE_SET_NAME"
+            exit 1
+          fi
+
+          aws cloudformation describe-change-set \
+            --stack-name "$STACK_NAME" \
+            --change-set-name "$CHANGE_SET_NAME" \
+            --query '{Status:Status,ExecutionStatus:ExecutionStatus,Changes:Changes[*].ResourceChange.{Action:Action,Resource:LogicalResourceId,Type:ResourceType}}' \
+            --output json
+
+          echo "Stack: $STACK_NAME"
+          echo "Change set: $CHANGE_SET_NAME"
+          echo "Review required. This workflow does not execute the change set."
