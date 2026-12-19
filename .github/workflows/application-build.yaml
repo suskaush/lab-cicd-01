@@ -1,0 +1,92 @@
+name: Java application build
+
+on:
+  push:
+    branches:
+      - feature/lab-cicd-01-application
+      - main
+    paths:
+      - 'app/**'
+      - '.github/workflows/application-build.yaml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'app/**'
+      - '.github/workflows/application-build.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and verify WAR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download repository source
+        uses: actions/checkout@v7
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: app/pom.xml
+
+      - name: Build and verify the application
+        run: mvn --batch-mode --no-transfer-progress -f app/pom.xml clean verify
+
+      - name: Save the WAR artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: application-war-${{ github.sha }}
+          path: app/target/ROOT.war
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Build the Docker image
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build --tag "lab-cicd-01-app:${IMAGE_TAG}" ./app
+          docker image inspect "lab-cicd-01-app:${IMAGE_TAG}" \
+            --format 'Image ID: {{.Id}}'
+      - name: Start the application container
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker run --detach \
+            --name lab-cicd-01-smoke \
+            --publish 127.0.0.1:8080:8080 \
+            "lab-cicd-01-app:${IMAGE_TAG}"
+
+      - name: Smoke-test the health endpoint
+        run: |
+          for attempt in {1..24}; do
+            status=$(curl --silent --show-error \
+              --max-time 5 \
+              --output health-response.json \
+              --write-out '%{http_code}' \
+              http://127.0.0.1:8080/health) || status=000
+
+            if [ "$status" = "200" ]; then
+              python3 -c 'import json; data=json.load(open("health-response.json")); assert data == {"status": "UP"}, data'
+              echo "Smoke test passed: HTTP 200 and status UP"
+              exit 0
+            fi
+
+            echo "Attempt ${attempt}: HTTP ${status}; waiting for startup"
+            sleep 5
+          done
+
+          echo "Smoke test failed: application did not become healthy"
+          exit 1
+
+      - name: Show container logs and clean up
+        if: always()
+        run: |
+          docker logs lab-cicd-01-smoke || true
+          docker rm --force lab-cicd-01-smoke || true

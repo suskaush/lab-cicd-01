@@ -1,0 +1,29 @@
+name: AWS authentication test
+
+on:
+  push:
+    branches:
+      - feature/lab-cicd-01-application
+    paths:
+      - .github/workflows/aws-auth-test.yaml
+
+permissions: {}
+
+jobs:
+  verify-aws:
+    name: Verify AWS account access
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Configure temporary AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+          allowed-account-ids: "893781670412"
+
+      - name: Show authenticated AWS identity
+        run: aws sts get-caller-identity --no-cli-pager
