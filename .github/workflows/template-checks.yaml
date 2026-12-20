@@ -29,3 +29,8 @@ jobs:
 
       - name: Check registry template
         run: cfn-lint infrastructure/registry.yaml
+      - name: Check application template
+        run: cfn-lint infrastructure/application.yaml
+
+      - name: Check application parameter JSON
+        run: python -m json.tool infrastructure/application-parameters.json > /dev/null
