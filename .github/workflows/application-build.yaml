@@ -3,7 +3,7 @@ name: Java application build
 on:
   push:
     branches:
-      - feature/lab-cicd-01-application
+      - feature/lab-cicd-01-image-publishing
       - main
     paths:
       - 'app/**'
@@ -22,7 +22,7 @@ jobs:
   build:
     name: Build and verify WAR
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Download repository source
@@ -84,6 +84,84 @@ jobs:
 
           echo "Smoke test failed: application did not become healthy"
           exit 1
+
+      - name: Configure AWS credentials for image publishing
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+          allowed-account-ids: "893781670412"
+      - name: Log Docker in to Amazon ECR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          AWS_REGION: us-east-1
+          ECR_REGISTRY: 893781670412.dkr.ecr.us-east-1.amazonaws.com
+        run: |
+          set -euo pipefail
+
+          aws ecr get-login-password --region "$AWS_REGION" |
+            docker login \
+              --username AWS \
+              --password-stdin "$ECR_REGISTRY"
+
+      - name: Tag and push the tested image to ECR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          ECR_REGISTRY: 893781670412.dkr.ecr.us-east-1.amazonaws.com
+          ECR_REPOSITORY: lab-cicd-01/app
+          SOURCE_IMAGE_TAG: ${{ github.sha }}
+          PUBLISH_IMAGE_TAG: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          SOURCE_IMAGE="lab-cicd-01-app:${SOURCE_IMAGE_TAG}"
+          DESTINATION_IMAGE="${ECR_REGISTRY}/${ECR_REPOSITORY}:${PUBLISH_IMAGE_TAG}"
+
+          docker image inspect "$SOURCE_IMAGE" > /dev/null
+          docker tag "$SOURCE_IMAGE" "$DESTINATION_IMAGE"
+          docker push "$DESTINATION_IMAGE"
+
+          echo "Published image: $DESTINATION_IMAGE"
+      - name: Verify published image and record its digest
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          AWS_REGION: us-east-1
+          ECR_REGISTRY: 893781670412.dkr.ecr.us-east-1.amazonaws.com
+          ECR_REPOSITORY: lab-cicd-01/app
+          PUBLISH_IMAGE_TAG: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_DIGEST=$(aws ecr describe-images \
+            --region "$AWS_REGION" \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids "imageTag=$PUBLISH_IMAGE_TAG" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text)
+
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Verification failed: ECR did not return a valid image digest."
+            exit 1
+          fi
+
+          IMAGE_REFERENCE="${ECR_REGISTRY}/${ECR_REPOSITORY}@${IMAGE_DIGEST}"
+
+          echo "Verified image: $IMAGE_REFERENCE"
+
+          {
+            echo "### Published container image"
+            echo ""
+            echo "- Source commit: $GITHUB_SHA"
+            echo "- Image tag: $PUBLISH_IMAGE_TAG"
+            echo "- Image digest: $IMAGE_DIGEST"
+            echo "- Deployment reference: $IMAGE_REFERENCE"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Show container logs and clean up
         if: always()
