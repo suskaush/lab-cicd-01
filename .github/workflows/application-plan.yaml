@@ -1,0 +1,258 @@
+name: Prepare application change set
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-cicd-01-application
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Validate and prepare application change set
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      AWS_REGION: us-east-1
+      STACK_NAME: lab-cicd-01-application
+      TEMPLATE_FILE: infrastructure/application.yaml
+      PARAMETERS_FILE: infrastructure/application-parameters.json
+      AWS_PAGER: ""
+
+    steps:
+      - name: Download repository files
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install CloudFormation linter
+        run: python -m pip install cfn-lint
+
+      - name: Validate application template
+        run: cfn-lint "$TEMPLATE_FILE"
+
+      - name: Validate application parameter JSON
+        run: python -m json.tool "$PARAMETERS_FILE" > /dev/null
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: "893781670412"
+
+      - name: Validate application template with AWS
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws cloudformation validate-template \
+            --template-body "file://${TEMPLATE_FILE}" \
+            --region "$AWS_REGION" \
+            --no-cli-pager
+      - name: Choose CREATE or UPDATE
+        id: stack_mode
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if STACK_STATUS=$(aws cloudformation describe-stacks \
+            --stack-name "$STACK_NAME" \
+            --region "$AWS_REGION" \
+            --query 'Stacks[0].StackStatus' \
+            --output text \
+            --no-cli-pager 2>stack-error.txt); then
+
+            echo "Existing stack status: $STACK_STATUS"
+
+            case "$STACK_STATUS" in
+              REVIEW_IN_PROGRESS)
+                CHANGE_SET_TYPE=CREATE
+                ;;
+              CREATE_COMPLETE|UPDATE_COMPLETE|UPDATE_ROLLBACK_COMPLETE)
+                CHANGE_SET_TYPE=UPDATE
+                ;;
+              *)
+                echo "Stop: stack status requires investigation before planning."
+                exit 1
+                ;;
+            esac
+          else
+            if grep -Fq 'ValidationError' stack-error.txt &&
+               grep -Fq "Stack with id $STACK_NAME does not exist" stack-error.txt; then
+              CHANGE_SET_TYPE=CREATE
+            else
+              cat stack-error.txt >&2
+              exit 1
+            fi
+          fi
+
+          echo "Selected change-set type: $CHANGE_SET_TYPE"
+          echo "change_set_type=$CHANGE_SET_TYPE" >> "$GITHUB_OUTPUT"
+
+
+      - name: Prepare application change set
+        id: change_set
+        shell: bash
+        env:
+          CHANGE_SET_TYPE: ${{ steps.stack_mode.outputs.change_set_type }}
+        run: |
+          set -euo pipefail
+
+          CHANGE_SET_NAME="application-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          CHANGE_SET_ARN=$(aws cloudformation create-change-set \
+            --stack-name "$STACK_NAME" \
+            --change-set-name "$CHANGE_SET_NAME" \
+            --change-set-type "$CHANGE_SET_TYPE" \
+            --template-body "file://${TEMPLATE_FILE}" \
+            --parameters "file://${PARAMETERS_FILE}" \
+            --description "Application plan for commit ${GITHUB_SHA}" \
+            --region "$AWS_REGION" \
+            --query 'Id' \
+            --output text \
+            --no-cli-pager)
+
+          echo "Prepared change-set request: $CHANGE_SET_ARN"
+          echo "change_set_arn=$CHANGE_SET_ARN" >> "$GITHUB_OUTPUT"
+          echo "change_set_type=$CHANGE_SET_TYPE" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for and check application change set
+        id: plan_result
+        shell: bash
+        env:
+          CHANGE_SET_ARN: ${{ steps.change_set.outputs.change_set_arn }}
+          CHANGE_SET_TYPE: ${{ steps.change_set.outputs.change_set_type }}
+        run: |
+          set -euo pipefail
+
+          if aws cloudformation wait change-set-create-complete \
+            --change-set-name "$CHANGE_SET_ARN" \
+            --region "$AWS_REGION"; then
+            echo "Change-set preparation finished."
+          else
+            echo "Waiter did not report success; checking the actual result."
+          fi
+
+          aws cloudformation describe-change-set \
+            --change-set-name "$CHANGE_SET_ARN" \
+            --region "$AWS_REGION" \
+            --output json \
+            --no-cli-pager > change-set-result.json
+
+          python - <<'PY'
+          import json
+          import os
+          import sys
+
+          with open("change-set-result.json") as file:
+              result = json.load(file)
+
+          status = result.get("Status", "")
+          execution = result.get("ExecutionStatus", "")
+          reason = result.get("StatusReason", "")
+
+          print(f"Status: {status}")
+          print(f"Execution status: {execution}")
+          print(f"Reason: {reason or 'None'}")
+
+          no_changes = (
+              os.environ["CHANGE_SET_TYPE"] == "UPDATE"
+              and status == "FAILED"
+              and (
+                  "The submitted information didn't contain changes." in reason
+                  or "No updates are to be performed." in reason
+              )
+          )
+
+          if no_changes:
+              has_changes = "false"
+              print("No changes needed. Nothing should be executed.")
+          elif status == "CREATE_COMPLETE" and execution == "AVAILABLE":
+              has_changes = "true"
+              print("Change set is available for review, not yet executed.")
+          else:
+              print("Planning failed or is incomplete. Inspect the AWS result.")
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"has_changes={has_changes}\n")
+          PY
+
+      - name: Summarize proposed application changes
+        shell: bash
+        env:
+          CHANGE_SET_ARN: ${{ steps.change_set.outputs.change_set_arn }}
+          CHANGE_SET_TYPE: ${{ steps.change_set.outputs.change_set_type }}
+          HAS_CHANGES: ${{ steps.plan_result.outputs.has_changes }}
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          import json
+          import os
+
+          with open("change-set-result.json") as file:
+              result = json.load(file)
+
+          lines = [
+              "### Application infrastructure plan",
+              "",
+              f"- Stack: `{os.environ['STACK_NAME']}`",
+              f"- Region: `{os.environ['AWS_REGION']}`",
+              f"- Source commit: `{os.environ['GITHUB_SHA']}`",
+              f"- Change-set type: `{os.environ['CHANGE_SET_TYPE']}`",
+              f"- Change-set ARN: `{os.environ['CHANGE_SET_ARN']}`",
+              "",
+          ]
+
+          if os.environ["HAS_CHANGES"] == "false":
+              lines.append("No infrastructure changes are needed. Nothing to execute.")
+          else:
+              changes = result.get("Changes", [])
+              lines.extend([
+                  f"Proposed resource changes: **{len(changes)}**",
+                  "",
+                  "| Action | Logical ID | Resource type | Replacement |",
+                  "|---|---|---|---|",
+              ])
+
+              for change in changes:
+                  resource = change.get("ResourceChange", {})
+                  values = [
+                      resource.get("Action", "-"),
+                      resource.get("LogicalResourceId", "-"),
+                      resource.get("ResourceType", "-"),
+                      resource.get("Replacement", "-"),
+                  ]
+                  cells = [
+                      str(value).replace("|", r"\|").replace("\n", " ")
+                      for value in values
+                  ]
+                  lines.append("| " + " | ".join(cells) + " |")
+
+              lines.extend([
+                  "",
+                  "**Review required:** inspect additions, modifications, removals "
+                  "and replacements before execution.",
+                  "",
+                  "This workflow has not executed the change set.",
+              ])
+
+          summary = "\n".join(lines) + "\n"
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as file:
+              file.write(summary)
+
+          print(summary)
+          PY
